@@ -66,6 +66,11 @@ class AppStrings {
     'contacts': 'Contacts',
     'read': 'Read',
     'unread': 'Unread',
+    'select_all': 'Select All',
+    'deselect_all': 'Deselect All',
+    'n_selected': '{n} selected',
+    'star_action': 'Star',
+    'unstar_action': 'Unstar',
 
     // Email detail
     'remove_star': 'Remove star',
@@ -264,6 +269,11 @@ class AppStrings {
     'contacts': 'কন্টাক্ট',
     'read': 'পঠিত',
     'unread': 'অপঠিত',
+    'select_all': 'সব সিলেক্ট',
+    'deselect_all': 'সব আনসিলেক্ট',
+    'n_selected': '{n}টি নির্বাচিত',
+    'star_action': 'স্টার',
+    'unstar_action': 'আনস্টার',
 
     // Email detail
     'remove_star': 'তারকা সরান',

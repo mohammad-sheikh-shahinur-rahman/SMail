@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'package:app_badge_plus/app_badge_plus.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'home_widget_service.dart';
 
 /// Shows local notifications when new mail arrives.
 class NotificationService {
@@ -62,9 +63,10 @@ class NotificationService {
     );
   }
 
-  /// Updates the launcher icon badge (Android/iOS). No-op where unsupported.
+  /// Updates the launcher icon badge (Android/iOS) and Home Screen Widget.
   Future<void> setBadge(int count) async {
     try {
+      await HomeWidgetService.instance.updateUnreadCount(count);
       if (!await AppBadgePlus.isSupported()) return;
       // updateBadge(0) clears the badge on supported platforms.
       await AppBadgePlus.updateBadge(count);

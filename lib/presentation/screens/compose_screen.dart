@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
@@ -47,16 +49,25 @@ class _ComposeScreenState extends State<ComposeScreen> {
   bool _showRecipientDetails = false;
   final List<EmailAttachmentData> _attachments = [];
   bool _encrypt = false;
+  Timer? _autoSaveTimer;
+  bool _isAutoSaving = false;
+  Account? _account;
+
+  final stt.SpeechToText _speech = stt.SpeechToText();
+  bool _isListening = false;
 
   @override
   void initState() {
     super.initState();
     _repository = EmailRepository(widget.database);
     _setupInitialValues();
+    _startAutoSaveTimer();
   }
 
   @override
   void dispose() {
+    _autoSaveTimer?.cancel();
+    if (_isListening) _speech.stop();
     _toController.dispose();
     _recipientNameController.dispose();
     _recipientDesignationController.dispose();
@@ -68,7 +79,7 @@ class _ComposeScreenState extends State<ComposeScreen> {
   }
 
   Future<void> _setupInitialValues() async {
-    final account = await _repository.getAccountById(widget.accountId);
+    _account = await _repository.getAccountById(widget.accountId);
 
     if (widget.initialTo != null && widget.initialTo!.isNotEmpty) {
       _toController.text = widget.initialTo!;
@@ -76,10 +87,10 @@ class _ComposeScreenState extends State<ComposeScreen> {
 
     if (widget.mode == ComposeMode.reply && widget.originalEmail != null) {
       _toController.text = widget.originalEmail!.fromEmail;
-      _subjectController.text = "Re: \${widget.originalEmail!.subject}";
+      _subjectController.text = "Re: ${widget.originalEmail!.subject}";
     } else if (widget.mode == ComposeMode.replyAll && widget.originalEmail != null) {
       _toController.text = widget.originalEmail!.fromEmail;
-      final accountEmail = account?.email.toLowerCase() ?? '';
+      final accountEmail = _account?.email.toLowerCase() ?? '';
       final ccParts = <String>[
         if (widget.originalEmail!.toEmail != null)
           ...widget.originalEmail!.toEmail!
@@ -88,12 +99,51 @@ class _ComposeScreenState extends State<ComposeScreen> {
               .where((e) => e.isNotEmpty && e.toLowerCase() != accountEmail),
       ];
       _ccController.text = ccParts.join(', ');
-      _subjectController.text = "Re: \${widget.originalEmail!.subject}";
+      _subjectController.text = "Re: ${widget.originalEmail!.subject}";
     } else if (widget.mode == ComposeMode.forward && widget.originalEmail != null) {
-      _subjectController.text = "Fwd: \${widget.originalEmail!.subject}";
+      _subjectController.text = "Fwd: ${widget.originalEmail!.subject}";
+    }
+
+    // Append per-account signature if available
+    if (_account != null && _account!.signature != null && _account!.signature!.trim().isNotEmpty) {
+      final sig = _account!.signature!.trim();
+      if (!_bodyController.text.contains(sig)) {
+        if (_bodyController.text.isEmpty) {
+          _bodyController.text = "\n\n-- \n$sig";
+        } else {
+          _bodyController.text += "\n\n-- \n$sig";
+        }
+      }
     }
 
     if (mounted) setState(() {});
+  }
+
+  void _startAutoSaveTimer() {
+    _autoSaveTimer?.cancel();
+    _autoSaveTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      _autoSaveDraft();
+    });
+  }
+
+  Future<void> _autoSaveDraft() async {
+    if (_isSending || _isAutoSaving) return;
+    final to = _toController.text.trim();
+    final subject = _subjectController.text.trim();
+    final body = _bodyController.text.trim();
+
+    if (to.isEmpty && subject.isEmpty && body.isEmpty) return;
+
+    _isAutoSaving = true;
+    try {
+      await _repository.saveDraft(
+        accountId: widget.accountId,
+        to: to,
+        subject: subject,
+        body: body,
+      );
+    } catch (_) {}
+    _isAutoSaving = false;
   }
 
   Future<void> _pickAttachments() async {
@@ -121,18 +171,116 @@ class _ComposeScreenState extends State<ComposeScreen> {
     final controller = _bodyController;
     final text = controller.text;
     final sel = controller.selection;
-    if (!sel.isValid || sel.isCollapsed) return;
+    if (!sel.isValid || sel.isCollapsed) {
+      controller.text += "**bold text**";
+      return;
+    }
     final selected = text.substring(sel.start, sel.end);
-    controller.text = text.replaceRange(sel.start, sel.end, "**\$selected**");
+    controller.text = text.replaceRange(sel.start, sel.end, "**$selected**");
   }
 
   void _formatItalic() {
     final controller = _bodyController;
     final text = controller.text;
     final sel = controller.selection;
-    if (!sel.isValid || sel.isCollapsed) return;
+    if (!sel.isValid || sel.isCollapsed) {
+      controller.text += "*italic text*";
+      return;
+    }
     final selected = text.substring(sel.start, sel.end);
-    controller.text = text.replaceRange(sel.start, sel.end, "*\$selected*");
+    controller.text = text.replaceRange(sel.start, sel.end, "*$selected*");
+  }
+
+  void _formatUnderline() {
+    final controller = _bodyController;
+    final text = controller.text;
+    final sel = controller.selection;
+    if (!sel.isValid || sel.isCollapsed) {
+      controller.text += "<u>underlined text</u>";
+      return;
+    }
+    final selected = text.substring(sel.start, sel.end);
+    controller.text = text.replaceRange(sel.start, sel.end, "<u>$selected</u>");
+  }
+
+  void _formatBullet() {
+    final controller = _bodyController;
+    final text = controller.text;
+    final sel = controller.selection;
+    if (!sel.isValid) {
+      controller.text += "\n• ";
+      return;
+    }
+    controller.text = text.replaceRange(sel.start, sel.end, "\n• ");
+  }
+
+  void _insertLink() {
+    final urlController = TextEditingController();
+    final labelController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(AppStrings.t(context, 'insert_link')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: labelController, decoration: const InputDecoration(labelText: 'Link Text')),
+            TextField(controller: urlController, decoration: const InputDecoration(labelText: 'URL (https://...)')),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: Text(AppStrings.t(context, 'cancel'))),
+          ElevatedButton(
+            onPressed: () {
+              final label = labelController.text.trim();
+              final url = urlController.text.trim();
+              if (url.isNotEmpty) {
+                final markdownLink = "[${label.isEmpty ? url : label}]($url)";
+                _bodyController.text += markdownLink;
+              }
+              Navigator.pop(context);
+            },
+            child: Text(AppStrings.t(context, 'ok')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _listenVoice() async {
+    if (!_isListening) {
+      bool available = await _speech.initialize(
+        onStatus: (status) {
+          if (status == 'done' || status == 'notListening') {
+            if (mounted) setState(() => _isListening = false);
+          }
+        },
+        onError: (errorNotification) {
+          if (mounted) setState(() => _isListening = false);
+        },
+      );
+      if (available) {
+        setState(() => _isListening = true);
+        _speech.listen(
+          onResult: (result) {
+            if (mounted && result.recognizedWords.isNotEmpty) {
+              setState(() {
+                _bodyController.text += ' ${result.recognizedWords}';
+              });
+            }
+          },
+        );
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Speech recognition not available on this device')),
+          );
+        }
+      }
+    } else {
+      setState(() => _isListening = false);
+      _speech.stop();
+    }
   }
 
   Future<void> _send() async {
@@ -141,7 +289,9 @@ class _ComposeScreenState extends State<ComposeScreen> {
     var body = _bodyController.text.trim();
 
     if (to.isEmpty || subject.isEmpty || body.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Please fill all fields')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppStrings.t(context, 'fill_all_fields'))),
+      );
       return;
     }
 
@@ -163,10 +313,17 @@ class _ComposeScreenState extends State<ComposeScreen> {
     setState(() => _isSending = false);
 
     if (sentId != null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Email sent successfully')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppStrings.t(context, 'email_sent'))),
+      );
       Navigator.pop(context);
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Failed to send email'), backgroundColor: Colors.redAccent));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(AppStrings.t(context, 'send_failed')),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
     }
   }
 
@@ -177,14 +334,18 @@ class _ComposeScreenState extends State<ComposeScreen> {
       subject: _subjectController.text.trim(),
       body: _bodyController.text.trim(),
     );
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Draft saved')));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppStrings.t(context, 'draft_saved'))),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    String title = "Compose";
-    if (widget.mode == ComposeMode.reply) title = "Reply";
-    if (widget.mode == ComposeMode.forward) title = "Forward";
+    String title = AppStrings.t(context, 'compose');
+    if (widget.mode == ComposeMode.reply) title = AppStrings.t(context, 'reply');
+    if (widget.mode == ComposeMode.forward) title = AppStrings.t(context, 'forward');
 
     return GlassBackground(
       child: Scaffold(
@@ -192,16 +353,36 @@ class _ComposeScreenState extends State<ComposeScreen> {
         appBar: AppBar(
           backgroundColor: Colors.transparent,
           elevation: 0,
-          leading: IconButton(icon: const Icon(Icons.close, color: Colors.black), onPressed: () => Navigator.pop(context)),
-          title: Text(title, style: GoogleFonts.inter(color: Colors.black, fontSize: 20, fontWeight: FontWeight.w700)),
+          leading: IconButton(
+            icon: Icon(Icons.close, color: context.onSurface),
+            onPressed: () => Navigator.pop(context),
+          ),
+          title: Text(
+            title,
+            style: GoogleFonts.inter(color: context.onSurface, fontSize: 20, fontWeight: FontWeight.w700),
+          ),
           actions: [
-            IconButton(icon: const Icon(Icons.save_outlined, color: Colors.black54), onPressed: _saveDraft),
+            IconButton(
+              icon: Icon(Icons.save_outlined, color: context.onSurface54),
+              onPressed: _saveDraft,
+              tooltip: AppStrings.t(context, 'save_draft'),
+            ),
             Padding(
               padding: const EdgeInsets.only(right: 16, top: 10, bottom: 10),
               child: ElevatedButton(
                 onPressed: _isSending ? null : _send,
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.black, foregroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20))),
-                child: _isSending ? const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2)) : const Text('Send'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0A84FF),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                ),
+                child: _isSending
+                    ? const SizedBox(
+                        height: 18,
+                        width: 18,
+                        child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                      )
+                    : Text(AppStrings.t(context, 'send')),
               ),
             ),
           ],
@@ -210,17 +391,17 @@ class _ComposeScreenState extends State<ComposeScreen> {
           children: [
             const Divider(height: 1),
             _buildFieldRow(
-              label: "To",
+              label: AppStrings.t(context, 'recipient_to'),
               controller: _toController,
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
-                    icon: Icon(Icons.person_add_alt_1_outlined, color: _showRecipientDetails ? Colors.blue : Colors.black38, size: 20),
+                    icon: Icon(Icons.person_add_alt_1_outlined, color: _showRecipientDetails ? Colors.blue : context.onSurface38, size: 20),
                     onPressed: () => setState(() => _showRecipientDetails = !_showRecipientDetails),
                   ),
                   IconButton(
-                    icon: Icon(_showBccCc ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down, color: Colors.black38, size: 20),
+                    icon: Icon(_showBccCc ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down, color: context.onSurface38, size: 20),
                     onPressed: () => setState(() => _showBccCc = !_showBccCc),
                   ),
                 ],
@@ -228,18 +409,16 @@ class _ComposeScreenState extends State<ComposeScreen> {
             ),
             if (_showRecipientDetails) ...[
               const Divider(height: 1, indent: 20),
-              _buildFieldRow(label: "Name", controller: _recipientNameController),
-              const Divider(height: 1, indent: 20),
-              _buildFieldRow(label: "Title", controller: _recipientDesignationController),
+              _buildFieldRow(label: AppStrings.t(context, 'full_name'), controller: _recipientNameController),
             ],
             if (_showBccCc) ...[
               const Divider(height: 1, indent: 20),
-              _buildFieldRow(label: "Cc", controller: _ccController),
+              _buildFieldRow(label: AppStrings.t(context, 'recipient_cc'), controller: _ccController),
               const Divider(height: 1, indent: 20),
-              _buildFieldRow(label: "Bcc", controller: _bccController),
+              _buildFieldRow(label: AppStrings.t(context, 'recipient_bcc'), controller: _bccController),
             ],
             const Divider(height: 1),
-            _buildFieldRow(label: "Subject", controller: _subjectController),
+            _buildFieldRow(label: AppStrings.t(context, 'subject'), controller: _subjectController),
             const Divider(height: 1),
             Expanded(
               child: Padding(
@@ -249,20 +428,75 @@ class _ComposeScreenState extends State<ComposeScreen> {
                   maxLines: null,
                   expands: true,
                   textAlignVertical: TextAlignVertical.top,
-                  style: GoogleFonts.inter(fontSize: 16, height: 1.6),
-                  decoration: const InputDecoration(hintText: 'Write your message...', border: InputBorder.none),
+                  style: GoogleFonts.inter(fontSize: 16, height: 1.6, color: context.onSurface),
+                  decoration: InputDecoration(
+                    hintText: AppStrings.t(context, 'body_hint'),
+                    border: InputBorder.none,
+                    hintStyle: GoogleFonts.inter(color: context.onSurface45),
+                  ),
                 ),
               ),
             ),
             if (_attachments.isNotEmpty)
-              SizedBox(height: 44, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [for (final att in _attachments) Padding(padding: const EdgeInsets.only(right: 8), child: Chip(label: Text(att.fileName), onDeleted: () => setState(() => _attachments.remove(att))))])),
+              SizedBox(
+                height: 44,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  children: [
+                    for (final att in _attachments)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: Chip(
+                          label: Text(att.fileName),
+                          onDeleted: () => setState(() => _attachments.remove(att)),
+                        ),
+                      )
+                  ],
+                ),
+              ),
+            // Formatter toolbar
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              decoration: BoxDecoration(
+                color: context.onSurface.withOpacity(0.04),
+                border: Border(top: BorderSide(color: context.onSurface.withOpacity(0.1))),
+              ),
               child: Row(
                 children: [
-                  IconButton(icon: const Icon(Icons.format_bold, color: Colors.black54), onPressed: _formatBold),
-                  IconButton(icon: const Icon(Icons.format_italic, color: Colors.black54), onPressed: _formatItalic),
-                  IconButton(icon: const Icon(Icons.attach_file, color: Colors.black54), onPressed: _pickAttachments),
+                  IconButton(
+                    icon: Icon(Icons.format_bold, color: context.onSurface70),
+                    onPressed: _formatBold,
+                    tooltip: AppStrings.t(context, 'bold'),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.format_italic, color: context.onSurface70),
+                    onPressed: _formatItalic,
+                    tooltip: AppStrings.t(context, 'italic'),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.format_underlined, color: context.onSurface70),
+                    onPressed: _formatUnderline,
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.format_list_bulleted, color: context.onSurface70),
+                    onPressed: _formatBullet,
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.link, color: context.onSurface70),
+                    onPressed: _insertLink,
+                    tooltip: AppStrings.t(context, 'link'),
+                  ),
+                  IconButton(
+                    icon: Icon(_isListening ? Icons.mic : Icons.mic_none, color: _isListening ? Colors.redAccent : context.onSurface70),
+                    onPressed: _listenVoice,
+                    tooltip: 'Voice Dictation',
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    icon: Icon(Icons.attach_file, color: context.onSurface70),
+                    onPressed: _pickAttachments,
+                  ),
                 ],
               ),
             ),
@@ -277,8 +511,20 @@ class _ComposeScreenState extends State<ComposeScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
       child: Row(
         children: [
-          SizedBox(width: 60, child: Text(label, style: GoogleFonts.inter(color: Colors.black45, fontSize: 15, fontWeight: FontWeight.w500))),
-          Expanded(child: TextField(controller: controller, style: GoogleFonts.inter(fontSize: 15), decoration: const InputDecoration(border: InputBorder.none, isDense: true))),
+          SizedBox(
+            width: 65,
+            child: Text(
+              label,
+              style: GoogleFonts.inter(color: context.onSurface54, fontSize: 14, fontWeight: FontWeight.w500),
+            ),
+          ),
+          Expanded(
+            child: TextField(
+              controller: controller,
+              style: GoogleFonts.inter(fontSize: 15, color: context.onSurface),
+              decoration: const InputDecoration(border: InputBorder.none, isDense: true),
+            ),
+          ),
           if (trailing != null) trailing,
         ],
       ),

@@ -17,7 +17,7 @@ class LockScreen extends StatefulWidget {
   State<LockScreen> createState() => _LockScreenState();
 }
 
-class _LockScreenState extends State<LockScreen> {
+class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
   final LocalAuthentication _auth = LocalAuthentication();
   final List<String> _digits = [];
   bool _error = false;
@@ -28,8 +28,27 @@ class _LockScreenState extends State<LockScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.settings.lockBiometric) {
       _tryBiometric();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      if (mounted) {
+        setState(() {
+          _checking = false;
+          _digits.clear();
+        });
+      }
     }
   }
 

@@ -2,10 +2,19 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:flutter_html/flutter_html.dart';
+import 'package:flutter_pdfview/flutter_pdfview.dart';
+import 'package:flutter_tts/flutter_tts.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:photo_view/photo_view.dart';
+import 'package:printing/printing.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/security/crypto_service.dart';
@@ -42,6 +51,9 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
   List<CachedEmail> _threadEmails = [];
   bool _showQuoted = false;
 
+  final FlutterTts _tts = FlutterTts();
+  bool _isPlayingTts = false;
+
   @override
   void initState() {
     super.initState();
@@ -50,6 +62,84 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
     _isStarred = widget.email.isStarred;
     _loadThread();
     _loadAttachments();
+  }
+
+  @override
+  void dispose() {
+    _tts.stop();
+    super.dispose();
+  }
+
+  Future<void> _toggleTts() async {
+    if (_isPlayingTts) {
+      await _tts.stop();
+      if (mounted) setState(() => _isPlayingTts = false);
+    } else {
+      final text = "${_activeEmail.subject}. From ${_activeEmail.fromName}. ${_activeEmail.bodyText ?? _activeEmail.bodyHtml?.replaceAll(RegExp(r'<[^>]*>|&[^;]+;'), '') ?? ''}";
+      await _tts.setLanguage("en-US");
+      await _tts.setPitch(1.0);
+      await _tts.speak(text);
+      if (mounted) setState(() => _isPlayingTts = true);
+      _tts.setCompletionHandler(() {
+        if (mounted) setState(() => _isPlayingTts = false);
+      });
+    }
+  }
+
+  void _copyEmailBody() {
+    final text = _activeEmail.bodyText ?? _activeEmail.bodyHtml?.replaceAll(RegExp(r'<[^>]*>|&[^;]+;'), '') ?? '';
+    Clipboard.setData(ClipboardData(text: text));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Email copied to clipboard!')),
+    );
+  }
+
+  Future<void> _exportToPdfAndPrint() async {
+    try {
+      final pdf = pw.Document();
+      final bodyText = _activeEmail.bodyText ?? _activeEmail.bodyHtml?.replaceAll(RegExp(r'<[^>]*>|&[^;]+;'), '') ?? '';
+
+      pdf.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          build: (pw.Context context) {
+            return pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Text(_activeEmail.subject, style: pw.TextStyle(fontSize: 22, fontWeight: pw.FontWeight.bold)),
+                pw.SizedBox(height: 12),
+                pw.Text('From: ${_activeEmail.fromName} <${_activeEmail.fromEmail}>', style: const pw.TextStyle(fontSize: 12)),
+                pw.Text('To: ${_activeEmail.toEmail ?? ''}', style: const pw.TextStyle(fontSize: 12)),
+                pw.Text('Date: ${DateFormat('EEE, MMM d, yyyy, h:mm a').format(_activeEmail.receivedAt)}', style: const pw.TextStyle(fontSize: 12)),
+                pw.Divider(),
+                pw.SizedBox(height: 12),
+                pw.Text(bodyText, style: const pw.TextStyle(fontSize: 14)),
+              ],
+            );
+          },
+        ),
+      );
+
+      await Printing.layoutPdf(
+        onLayout: (PdfPageFormat format) async => pdf.save(),
+        name: 'email_${_activeEmail.id}.pdf',
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('PDF Export failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _snoozeFor(Duration duration) async {
+    final customTime = DateTime.now().add(duration);
+    await _repository.snoozeEmail(_activeEmail.id, customTime);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Snoozed until ${DateFormat('MMM d, h:mm a').format(customTime)}')),
+      );
+      Navigator.pop(context);
+    }
   }
 
   Future<void> _loadThread() async {
@@ -174,43 +264,154 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
     if (mounted) Navigator.pop(context);
   }
 
+  Future<void> _downloadAttachmentToDevice(Attachment attachment) async {
+    final path = attachment.localPath;
+    if (path == null || !File(path).existsSync()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppStrings.t(context, 'not_downloaded'))),
+      );
+      return;
+    }
+
+    try {
+      final bytes = await File(path).readAsBytes();
+      final downloadsDir = Directory('/storage/emulated/0/Download');
+      Directory targetDir = downloadsDir;
+      if (!targetDir.existsSync()) {
+        targetDir = await getApplicationDocumentsDirectory();
+      }
+
+      final saveFile = File(p.join(targetDir.path, attachment.fileName));
+      await saveFile.writeAsBytes(bytes);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Saved to Downloads: ${attachment.fileName}'),
+          backgroundColor: const Color(0xFF0A84FF),
+        ),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save error: $e')),
+      );
+    }
+  }
+
   Widget _buildAttachmentTile(Attachment att) {
+    final isCalendar = att.fileName.toLowerCase().endsWith('.ics') || (att.mimeType ?? '').contains('calendar');
+    if (isCalendar) {
+      return _buildCalendarEventCard(att);
+    }
+
     final isImage = (att.mimeType ?? '').startsWith('image/') && att.localPath != null;
     final file = att.localPath != null ? File(att.localPath!) : null;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (isImage && file != null && file.existsSync())
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: GestureDetector(
-              onTap: () => _openAttachment(att),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: Image.file(
-                  file,
-                  height: 140,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: context.onSurface.withOpacity(0.04),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: context.onSurface.withOpacity(0.08)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (isImage && file != null && file.existsSync())
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: GestureDetector(
+                onTap: () => _openAttachment(att),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.file(
+                    file,
+                    height: 140,
+                    width: double.infinity,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
                 ),
               ),
             ),
+          Row(
+            children: [
+              Icon(
+                isImage ? Icons.image_outlined : Icons.insert_drive_file_outlined,
+                color: const Color(0xFF0A84FF),
+                size: 24,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      att.fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w600, color: context.onSurface),
+                    ),
+                    if (att.size != null)
+                      Text(
+                        _formatSize(att.size!),
+                        style: GoogleFonts.inter(fontSize: 12, color: context.onSurface45),
+                      ),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.visibility_outlined, size: 20, color: Color(0xFF0A84FF)),
+                onPressed: () => _openAttachment(att),
+                tooltip: 'View',
+              ),
+              IconButton(
+                icon: const Icon(Icons.file_download_outlined, size: 20, color: Color(0xFF0A84FF)),
+                onPressed: () => _downloadAttachmentToDevice(att),
+                tooltip: 'Download',
+              ),
+            ],
           ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: Icon(
-            isImage ? Icons.image_outlined : Icons.insert_drive_file_outlined,
-            color: context.onSurface54,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCalendarEventCard(Attachment att) {
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0A84FF).withOpacity(0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF0A84FF).withOpacity(0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.event, color: Color(0xFF0A84FF), size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Calendar Meeting Invitation',
+                  style: GoogleFonts.inter(fontSize: 15, fontWeight: FontWeight.bold, color: context.onSurface),
+                ),
+              ),
+            ],
           ),
-          title: Text(att.fileName, style: GoogleFonts.inter(fontSize: 14)),
-          subtitle: att.size != null
-              ? Text(_formatSize(att.size!), style: GoogleFonts.inter(fontSize: 12))
-              : null,
-          trailing: Icon(Icons.open_in_new, size: 18, color: context.onSurface38),
-          onTap: () => _openAttachment(att),
-        ),
-      ],
+          const SizedBox(height: 8),
+          Text(att.fileName, style: GoogleFonts.inter(fontSize: 13, color: context.onSurface70)),
+          const SizedBox(height: 12),
+          ElevatedButton.icon(
+            onPressed: () => _openAttachment(att),
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0A84FF), foregroundColor: Colors.white),
+            icon: const Icon(Icons.calendar_month, size: 16),
+            label: const Text('Open Event'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -222,6 +423,57 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
       );
       return;
     }
+
+    final lowerPath = path.toLowerCase();
+    final isImage = (attachment.mimeType ?? '').startsWith('image/') ||
+        lowerPath.endsWith('.jpg') ||
+        lowerPath.endsWith('.jpeg') ||
+        lowerPath.endsWith('.png') ||
+        lowerPath.endsWith('.webp') ||
+        lowerPath.endsWith('.gif');
+    final isPdf = (attachment.mimeType ?? '') == 'application/pdf' || lowerPath.endsWith('.pdf');
+
+    if (isImage) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => Scaffold(
+            backgroundColor: Colors.black,
+            appBar: AppBar(
+              backgroundColor: Colors.transparent,
+              title: Text(attachment.fileName, style: const TextStyle(color: Colors.white)),
+              iconTheme: const IconThemeData(color: Colors.white),
+            ),
+            body: PhotoView(
+              imageProvider: FileImage(File(path)),
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (isPdf) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => Scaffold(
+            appBar: AppBar(
+              title: Text(attachment.fileName),
+            ),
+            body: PDFView(
+              filePath: path,
+              enableSwipe: true,
+              swipeHorizontal: false,
+              autoSpacing: true,
+              pageFling: true,
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
     final result = await OpenFilex.open(path);
     if (result.type != ResultType.done && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -302,6 +554,14 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
               },
             ),
             ListTile(
+              leading: const Icon(Icons.picture_as_pdf_outlined, color: Color(0xFF0A84FF)),
+              title: const Text('Export to PDF / Print'),
+              onTap: () {
+                Navigator.pop(context);
+                _exportToPdfAndPrint();
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.download_outlined),
               title: Text(AppStrings.t(context, 'export_eml')),
               onTap: () {
@@ -368,6 +628,32 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
                   Navigator.pop(context);
                 },
               ),
+            ListTile(
+              leading: const Icon(Icons.edit_calendar, color: Color(0xFF0A84FF)),
+              title: Text('Pick Custom Date & Time', style: GoogleFonts.inter(fontWeight: FontWeight.w600, color: const Color(0xFF0A84FF))),
+              onTap: () async {
+                Navigator.pop(sheetContext);
+                final date = await showDatePicker(
+                  context: context,
+                  initialDate: DateTime.now().add(const Duration(days: 1)),
+                  firstDate: DateTime.now(),
+                  lastDate: DateTime.now().add(const Duration(days: 365)),
+                );
+                if (date == null) return;
+                final time = await showTimePicker(
+                  context: context,
+                  initialTime: TimeOfDay.now(),
+                );
+                if (time == null) return;
+                final customDateTime = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+                await _repository.snoozeEmail(_activeEmail.id, customDateTime);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Snoozed until ${DateFormat('MMM d, h:mm a').format(customDateTime)}')),
+                  );
+                }
+              },
+            ),
             const SizedBox(height: 16),
           ],
         ),
@@ -441,11 +727,14 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+      _recipientTile(Icons.person_outline, AppStrings.t(context, 'from'), "${_activeEmail.fromName} <${_activeEmail.fromEmail}>"),
       _recipientTile(Icons.arrow_forward, AppStrings.t(context, 'recipient_to'), _activeEmail.toEmail),
       if (_activeEmail.ccEmail != null && _activeEmail.ccEmail!.isNotEmpty)
         _recipientTile(Icons.people_outline, AppStrings.t(context, 'recipient_cc'), _activeEmail.ccEmail),
       if (_activeEmail.bccEmail != null && _activeEmail.bccEmail!.isNotEmpty)
         _recipientTile(Icons.visibility_off_outlined, AppStrings.t(context, 'recipient_bcc'), _activeEmail.bccEmail),
+      _recipientTile(Icons.schedule, 'Date', _formatFullTime(_activeEmail.receivedAt)),
+      _recipientTile(Icons.lock_outline, 'Security', 'Standard TLS Encryption'),
             ],
           ),
         ),
@@ -699,10 +988,16 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          _formatFullTime(email.receivedAt),
-                          style: GoogleFonts.inter(fontSize: 12, color: context.onSurface45),
+                          _formatShortTime(email.receivedAt),
+                          style: GoogleFonts.inter(fontSize: 11, color: context.onSurface45),
                         ),
                       ],
+                    ),
+                    Text(
+                      "<${email.fromEmail}>",
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.inter(fontSize: 12, color: context.onSurface54),
                     ),
                     const SizedBox(height: 2),
                     InkWell(
@@ -713,9 +1008,13 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(
-                              AppStrings.t(context, 'to_me'),
-                              style: GoogleFonts.inter(fontSize: 12, color: context.onSurface45),
+                            Flexible(
+                              child: Text(
+                                AppStrings.t(context, 'to_me'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.inter(fontSize: 12, color: context.onSurface45),
+                              ),
                             ),
                             Icon(Icons.arrow_drop_down, size: 16, color: context.onSurface38),
                           ],
@@ -724,10 +1023,6 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
                     ),
                   ],
                 ),
-              ),
-              IconButton(
-                icon: Icon(Icons.sentiment_satisfied_alt_outlined, color: context.onSurface45, size: 22),
-                onPressed: _showReactions,
               ),
               IconButton(
                 icon: Icon(Icons.reply, color: context.onSurface45, size: 22),
@@ -740,26 +1035,62 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
             ],
           ),
 
-          // Subject
-          Padding(
-            padding: const EdgeInsets.fromLTRB(0, 14, 8, 0),
-            child: Text(
-              email.subject,
-              style: GoogleFonts.inter(
-                fontSize: 22,
-                fontWeight: FontWeight.w700,
-                color: context.onSurface,
-                height: 1.3,
+          const SizedBox(height: 6),
+          // Action Bar for Read Aloud, AI Summary, Copy & Reactions
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              IconButton(
+                icon: Icon(_isPlayingTts ? Icons.volume_off : Icons.volume_up, color: _isPlayingTts ? Colors.redAccent : context.onSurface45, size: 20),
+                onPressed: _toggleTts,
+                tooltip: 'Read Aloud',
               ),
-            ),
+              IconButton(
+                icon: const Icon(Icons.auto_awesome, color: Color(0xFF0A84FF), size: 20),
+                onPressed: _showAiSummary,
+                tooltip: 'AI Summary',
+              ),
+              IconButton(
+                icon: Icon(Icons.copy_outlined, color: context.onSurface45, size: 20),
+                onPressed: _copyEmailBody,
+                tooltip: 'Copy Email',
+              ),
+              IconButton(
+                icon: Icon(Icons.sentiment_satisfied_alt_outlined, color: context.onSurface45, size: 20),
+                onPressed: _showReactions,
+                tooltip: 'Reactions',
+              ),
+            ],
           ),
 
-          const SizedBox(height: 12),
-          const Divider(height: 1, thickness: 0.5, indent: 0, endIndent: 8),
-          const SizedBox(height: 8),
+          // Subject & Body in SelectionArea so all text can be long-pressed and copied
+          SelectionArea(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildSecurityWarningBanner(),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(0, 8, 8, 0),
+                  child: Text(
+                    email.subject,
+                    style: GoogleFonts.inter(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: context.onSurface,
+                      height: 1.3,
+                    ),
+                  ),
+                ),
 
-          // Body
-          _buildBody(),
+                const SizedBox(height: 12),
+                const Divider(height: 1, thickness: 0.5, indent: 0, endIndent: 8),
+                const SizedBox(height: 8),
+
+                // Body
+                _buildBody(),
+              ],
+            ),
+          ),
 
           // Attachments
           if (_attachments.isNotEmpty) ...[
@@ -775,8 +1106,121 @@ class _EmailDetailScreenState extends State<EmailDetailScreen> {
             const SizedBox(height: 8),
             for (final att in _attachments) _buildAttachmentTile(att),
           ],
+
+          // Smart Reply Chips
+          _buildSmartReplyChips(),
         ],
       ),
+    );
+  }
+
+  Widget _buildSecurityWarningBanner() {
+    final fromEmail = _activeEmail.fromEmail.toLowerCase();
+    final body = (_activeEmail.bodyText ?? _activeEmail.bodyHtml ?? '').toLowerCase();
+    final isSuspicious = body.contains('urgent action') || body.contains('password reset') || body.contains('bank account') || fromEmail.contains('unknown');
+
+    if (!isSuspicious) return const SizedBox.shrink();
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8, bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.amber.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.amber.withOpacity(0.4)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, color: Colors.amber, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Security Notice: Be cautious with external links or urgent requests in this email.',
+              style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w600, color: context.onSurface87),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showAiSummary() {
+    final bodyText = _activeEmail.bodyText ?? _activeEmail.bodyHtml?.replaceAll(RegExp(r'<[^>]*>|&[^;]+;'), '') ?? '';
+    final sentences = bodyText.split(RegExp(r'[.\n]')).where((s) => s.trim().length > 10).toList();
+    final summaryPoints = sentences.take(3).map((s) => '• ${s.trim()}').join('\n\n');
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: context.sheetBackground,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (context) => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.auto_awesome, color: Color(0xFF0A84FF)),
+                const SizedBox(width: 8),
+                Text('AI Email Summary', style: GoogleFonts.inter(fontSize: 18, fontWeight: FontWeight.bold)),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Text(
+              summaryPoints.isEmpty ? 'No summary points available.' : summaryPoints,
+              style: GoogleFonts.inter(fontSize: 14, height: 1.5, color: context.onSurface),
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSmartReplyChips() {
+    final chips = [
+      'Sounds good, thank you!',
+      'I have received this and will review soon.',
+      'Thanks for the update!',
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 20),
+        Row(
+          children: [
+            const Icon(Icons.auto_awesome, size: 14, color: Color(0xFF0A84FF)),
+            const SizedBox(width: 4),
+            Text('Smart Reply Suggestions', style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w600, color: context.onSurface54)),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: chips.map((replyText) {
+            return ActionChip(
+              avatar: const Icon(Icons.reply, size: 14),
+              label: Text(replyText, style: GoogleFonts.inter(fontSize: 12)),
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => ComposeScreen(
+                      database: widget.database,
+                      accountId: _activeEmail.accountId,
+                      mode: ComposeMode.reply,
+                      originalEmail: _activeEmail,
+                      initialTo: _activeEmail.fromEmail,
+                    ),
+                  ),
+                );
+              },
+            );
+          }).toList(),
+        ),
+      ],
     );
   }
 

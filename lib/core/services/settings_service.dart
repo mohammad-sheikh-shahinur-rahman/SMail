@@ -11,6 +11,7 @@ class SettingsService extends ChangeNotifier {
   static const _lockKey = 'settings_lock_enabled';
   static const _pinKey = 'settings_lock_pin';
   static const _biometricKey = 'settings_lock_biometric';
+  static const _blockImagesKey = 'settings_block_remote_images';
 
   final SecureStorageService _storage;
   ThemeMode _themeMode = ThemeMode.light;
@@ -20,6 +21,7 @@ class SettingsService extends ChangeNotifier {
   bool _vibrationEnabled = true;
   bool _lockEnabled = false;
   bool _lockBiometric = false;
+  bool _blockRemoteImages = true;
 
   SettingsService(this._storage);
 
@@ -30,6 +32,7 @@ class SettingsService extends ChangeNotifier {
   bool get vibrationEnabled => _vibrationEnabled;
   bool get lockEnabled => _lockEnabled;
   bool get lockBiometric => _lockBiometric;
+  bool get blockRemoteImages => _blockRemoteImages;
 
   /// Loads persisted settings. Call once at startup.
   Future<void> load() async {
@@ -66,6 +69,10 @@ class SettingsService extends ChangeNotifier {
     final biometric = all[_biometricKey];
     if (biometric != null) {
       _lockBiometric = biometric == 'true';
+    }
+    final blockImages = all[_blockImagesKey];
+    if (blockImages != null) {
+      _blockRemoteImages = blockImages == 'true';
     }
     notifyListeners();
   }
@@ -126,6 +133,12 @@ class SettingsService extends ChangeNotifier {
     _lockBiometric = enabled;
     notifyListeners();
     await _storage.write(_biometricKey, enabled.toString());
+  }
+
+  Future<void> setBlockRemoteImages(bool enabled) async {
+    _blockRemoteImages = enabled;
+    notifyListeners();
+    await _storage.write(_blockImagesKey, enabled.toString());
   }
 
   Future<String?> getPin() => _storage.read(_pinKey);

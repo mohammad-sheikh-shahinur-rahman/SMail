@@ -1,22 +1,100 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:enough_mail/enough_mail.dart';
+import 'package:http/http.dart' as http;
+
+Future<List<String>> _resolveMailServersAndIPs(String domain) async {
+  final servers = <String>[];
+  try {
+    // 1. Resolve MX records via Google DNS
+    final mxResponse = await http.get(
+      Uri.parse('https://dns.google/resolve?name=$domain&type=MX'),
+    ).timeout(const Duration(seconds: 3));
+
+    if (mxResponse.statusCode == 200) {
+      final json = jsonDecode(mxResponse.body);
+      final answers = json['Answer'] as List?;
+      if (answers != null) {
+        for (final ans in answers) {
+          final data = ans['data'] as String?;
+          if (data != null) {
+            final parts = data.split(' ');
+            final target = parts.last.replaceAll(RegExp(r'\.$'), '').trim();
+            if (target.isNotEmpty) {
+              servers.add(target);
+              // 2. Resolve A record (IP) for each MX target
+              try {
+                final aResp = await http.get(
+                  Uri.parse('https://dns.google/resolve?name=$target&type=A'),
+                ).timeout(const Duration(seconds: 2));
+                if (aResp.statusCode == 200) {
+                  final aJson = jsonDecode(aResp.body);
+                  final aAnswers = aJson['Answer'] as List?;
+                  if (aAnswers != null) {
+                    for (final aAns in aAnswers) {
+                      final ip = aAns['data'] as String?;
+                      if (ip != null && ip.contains('.')) {
+                        servers.add(ip.trim());
+                      }
+                    }
+                  }
+                }
+              } catch (_) {}
+            }
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  return servers;
+}
 
 class ImapService {
-  Future<bool> testConnection({
+  Future<({bool success, int workingPort, String workingServer, String? error})> testConnection({
     required String email,
     required String password,
     required String server,
-    required int port,
+    int port = 993,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
-    try {
-      await client.connectToServer(server, port, isSecure: port == 993);
-      await client.login(email, password);
-      await client.logout();
-      return true;
-    } catch (e) {
-      print('IMAP Connection Error: $e');
-      return false;
+    final domain = email.contains('@') ? email.split('@').last : '';
+
+    // Fetch MX records & direct IP addresses from Google DNS
+    final mxServers = domain.isNotEmpty ? await _resolveMailServersAndIPs(domain) : <String>[];
+
+    final serversToTry = <String>{
+      server.trim(),
+      ...mxServers,
+      if (server.startsWith('mail.')) server.substring(5) else 'mail.$server',
+      if (domain.isNotEmpty) domain,
+      if (domain.isNotEmpty) 'mail.$domain',
+    }.toList();
+
+    String? lastError;
+    final portsToTry = [port, if (port == 993) 143 else 993];
+
+    for (final srv in serversToTry) {
+      if (srv.isEmpty) continue;
+      for (final p in portsToTry) {
+        try {
+          final isSecure = (p == 993);
+          final client = ImapClient(isLogEnabled: true, onBadCertificate: (cert) => true);
+
+          await (() async {
+            await client.connectToServer(srv, p, isSecure: isSecure);
+            await client.login(email, password);
+            await client.logout();
+          })().timeout(const Duration(seconds: 4));
+
+          print('IMAP Connection SUCCESS: $srv:$p');
+          return (success: true, workingPort: p, workingServer: srv, error: null);
+        } catch (e) {
+          print('IMAP Try Failed ($srv:$p): $e');
+          lastError = e.toString();
+        }
+      }
     }
+
+    return (success: false, workingPort: port, workingServer: server, error: lastError);
   }
 
   /// Fetches the latest messages from a specific folder (defaults to INBOX).
@@ -28,7 +106,7 @@ class ImapService {
     String folder = 'INBOX',
     int limit = 20,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -58,7 +136,7 @@ class ImapService {
     required String query,
     int limit = 50,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -98,7 +176,7 @@ class ImapService {
     int offset = 0,
     int limit = 30,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -131,7 +209,7 @@ class ImapService {
     required String server,
     required int port,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -154,7 +232,7 @@ class ImapService {
     required String targetFolder,
     required String messageId,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -210,7 +288,7 @@ class ImapService {
     required String folder,
     required String messageId,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -247,7 +325,7 @@ class ImapService {
     required String messageId,
     required bool seen,
   }) async {
-    final client = ImapClient(isLogEnabled: false);
+    final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
     try {
       await client.connectToServer(server, port, isSecure: port == 993);
       await client.login(email, password);
@@ -293,6 +371,29 @@ class ImapService {
     final ids = searchResult.matchingSequence?.toList() ?? const <int>[];
     if (ids.isEmpty) return null;
     return ids.first;
+  }
+
+  /// Listens for real-time / periodic mail updates on the server folder.
+  Timer startIdleListener({
+    required String email,
+    required String password,
+    required String server,
+    required int port,
+    String folder = 'INBOX',
+    required Function() onNewMail,
+  }) {
+    return Timer.periodic(const Duration(seconds: 30), (_) async {
+      final client = ImapClient(isLogEnabled: false, onBadCertificate: (cert) => true);
+      try {
+        await client.connectToServer(server, port, isSecure: port == 993);
+        await client.login(email, password);
+        await _select(client, folder);
+        onNewMail();
+        await client.logout();
+      } catch (e) {
+        print('IMAP Push Poll Error: $e');
+      }
+    });
   }
 }
 

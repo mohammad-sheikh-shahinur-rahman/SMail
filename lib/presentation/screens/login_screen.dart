@@ -22,12 +22,28 @@ class _LoginScreenState extends State<LoginScreen> {
   final _passwordController = TextEditingController();
   final _imapServerController = TextEditingController();
   final _smtpServerController = TextEditingController();
+  final _imapPortController = TextEditingController(text: '993');
+  final _smtpPortController = TextEditingController(text: '465');
   final _nameController = TextEditingController();
   
   final _secureStorage = SecureStorageService();
   final _imapService = ImapService();
   
   bool _isLoading = false;
+  bool _useSsl = true;
+  bool _showAdvanced = false;
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    _imapServerController.dispose();
+    _smtpServerController.dispose();
+    _imapPortController.dispose();
+    _smtpPortController.dispose();
+    _nameController.dispose();
+    super.dispose();
+  }
 
   Future<void> _handleConnect() async {
     final email = _emailController.text.trim();
@@ -37,6 +53,9 @@ class _LoginScreenState extends State<LoginScreen> {
         ? server.replaceFirst('imap', 'smtp')
         : _smtpServerController.text.trim();
     final name = _nameController.text.trim();
+
+    final reqImapPort = int.tryParse(_imapPortController.text.trim()) ?? (_useSsl ? 993 : 143);
+    final reqSmtpPort = int.tryParse(_smtpPortController.text.trim()) ?? (_useSsl ? 465 : 587);
 
     if (email.isEmpty || password.isEmpty || server.isEmpty || name.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -48,26 +67,26 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _isLoading = true);
 
     try {
-      final success = await _imapService.testConnection(
+      final res = await _imapService.testConnection(
         email: email,
         password: password,
         server: server,
-        port: 993,
+        port: reqImapPort,
       );
 
-      if (success) {
+      if (res.success) {
         // 1. Save password securely
         await _secureStorage.saveCredentials(email: email, password: password);
 
-        // 2. Save account info to database
+        // 2. Save account info to database with working server and port
         await widget.database.into(widget.database.accounts).insert(
           AccountsCompanion.insert(
             email: email,
             name: name,
-            imapServer: server,
-            imapPort: 993,
+            imapServer: res.workingServer,
+            imapPort: res.workingPort,
             smtpServer: smtpServer,
-            smtpPort: 465,
+            smtpPort: reqSmtpPort,
           ),
         );
 
@@ -83,8 +102,22 @@ class _LoginScreenState extends State<LoginScreen> {
         }
       } else {
         if (mounted) {
+          String errorMsg = AppStrings.t(context, 'connection_failed');
+          if (res.error != null) {
+            if (res.error!.contains('TimeoutException')) {
+              errorMsg = 'Connection Timed Out. Please check your email password or cPanel server status.';
+            } else if (res.error!.contains('Failed host lookup') || res.error!.contains('SocketException')) {
+              errorMsg = 'DNS Lookup Failed. Please check your mobile internet connection.';
+            } else {
+              errorMsg = 'Connection failed: ${res.error}';
+            }
+          }
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(AppStrings.t(context, 'connection_failed'))),
+            SnackBar(
+              content: Text(errorMsg),
+              backgroundColor: Colors.redAccent,
+              duration: const Duration(seconds: 6),
+            ),
           );
         }
       }
@@ -157,7 +190,56 @@ class _LoginScreenState extends State<LoginScreen> {
               _buildLabel(AppStrings.t(context, 'smtp_server_optional')),
               _buildTextField(_smtpServerController, 'smtp.example.com', false),
 
-              const SizedBox(height: 40),
+              const SizedBox(height: 12),
+              TextButton.icon(
+                onPressed: () => setState(() => _showAdvanced = !_showAdvanced),
+                icon: Icon(_showAdvanced ? Icons.keyboard_arrow_up : Icons.tune, size: 18, color: const Color(0xFF0A84FF)),
+                label: Text(
+                  _showAdvanced ? 'Hide Advanced Port Settings' : 'Advanced Port & SSL Settings',
+                  style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w600, color: const Color(0xFF0A84FF)),
+                ),
+              ),
+              if (_showAdvanced) ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildLabel('IMAP Port'),
+                          _buildTextField(_imapPortController, '993', false),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildLabel('SMTP Port'),
+                          _buildTextField(_smtpPortController, '465', false),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('Use SSL/TLS Security', style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w600)),
+                  value: _useSsl,
+                  onChanged: (val) {
+                    setState(() {
+                      _useSsl = val;
+                      _imapPortController.text = val ? '993' : '143';
+                      _smtpPortController.text = val ? '465' : '587';
+                    });
+                  },
+                ),
+              ],
+
+              const SizedBox(height: 24),
               
               SizedBox(
                 width: double.infinity,

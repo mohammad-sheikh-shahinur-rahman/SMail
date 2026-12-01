@@ -184,9 +184,24 @@ class EmailRepository {
     await (database.delete(database.cachedEmails)..where((t) => t.id.isIn(ids))).go();
   }
 
+  /// Purges emails in Trash or Spam folders older than [daysThreshold] (default 30 days).
+  Future<int> purgeOldTrashAndSpam({int daysThreshold = 30}) async {
+    final cutoff = DateTime.now().subtract(Duration(days: daysThreshold));
+    return await (database.delete(database.cachedEmails)
+      ..where((t) =>
+          (t.folder.equals(EmailFolder.trash) | t.folder.equals('Spam')) &
+          t.receivedAt.isSmallerThanValue(cutoff)))
+        .go();
+  }
+
   Future<void> bulkArchive(List<int> ids) async {
     await (database.update(database.cachedEmails)..where((t) => t.id.isIn(ids)))
         .write(const CachedEmailsCompanion(folder: Value(EmailFolder.archive)));
+  }
+
+  Future<void> bulkToggleStar(List<int> ids, {required bool star}) async {
+    await (database.update(database.cachedEmails)..where((t) => t.id.isIn(ids)))
+        .write(CachedEmailsCompanion(isStarred: Value(star)));
   }
 
   Future<void> snoozeEmail(int id, DateTime until) async {
@@ -520,14 +535,62 @@ class EmailRepository {
     final messageId = msg.getHeaderValue('Message-ID') ?? msg.hashCode.toString();
     final existing = await (database.select(database.cachedEmails)..where((t) => t.messageId.equals(messageId))).getSingleOrNull();
     if (existing != null) return false;
-    await database.into(database.cachedEmails).insert(
+
+    final hasAtt = msg.hasAttachments();
+
+    final insertedId = await database.into(database.cachedEmails).insert(
       CachedEmailsCompanion.insert(
         accountId: accountId, messageId: messageId, fromName: msg.from?.first.personalName ?? msg.fromEmail ?? 'Unknown',
         fromEmail: msg.fromEmail ?? '', toEmail: Value(msg.to?.map((a) => a.email).join(', ') ?? ''),
         subject: msg.decodeSubject() ?? '(No Subject)', bodyHtml: Value(msg.decodeTextHtmlPart()), bodyText: Value(msg.decodeTextPlainPart()),
         receivedAt: msg.decodeDate() ?? DateTime.now(), isRead: Value(false), folder: Value(folder),
+        hasAttachments: Value(hasAtt),
       ),
     );
+
+    if (hasAtt) {
+      try {
+        final List<MimePart> attachmentParts = [];
+        void collectAttachments(MimePart part) {
+          final fileName = part.decodeFileName();
+          if (fileName != null) {
+            attachmentParts.add(part);
+          }
+          if (part.parts != null) {
+            for (final subPart in part.parts!) {
+              collectAttachments(subPart);
+            }
+          }
+        }
+        collectAttachments(msg);
+
+        for (final part in attachmentParts) {
+          final filename = part.decodeFileName() ?? 'attachment_${DateTime.now().millisecondsSinceEpoch}';
+          final mimeType = part.mediaType.toString();
+          final bytes = part.decodeContentBinary();
+
+          if (bytes != null && bytes.isNotEmpty) {
+            final appDir = await getApplicationDocumentsDirectory();
+            final file = File(p.join(appDir.path, 'attachments', filename));
+            await file.parent.create(recursive: true);
+            await file.writeAsBytes(bytes);
+
+            await database.into(database.attachments).insert(
+              AttachmentsCompanion.insert(
+                emailId: insertedId,
+                fileName: filename,
+                mimeType: Value(mimeType),
+                size: Value(bytes.length),
+                localPath: Value(file.path),
+              ),
+            );
+          }
+        }
+      } catch (e) {
+        print('Attachment saving error: $e');
+      }
+    }
+
     return true;
   }
 

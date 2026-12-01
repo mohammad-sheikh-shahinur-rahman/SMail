@@ -56,11 +56,13 @@ void main() async {
 }
 
 Future<void> _runPostStartupTasks(AppDatabase database) async {
+  final repo = EmailRepository(database);
   // Send any scheduled emails that became due while the app was closed.
   try {
-    await EmailRepository(database).processScheduledEmails();
+    await repo.processScheduledEmails();
+    await repo.purgeOldTrashAndSpam();
   } catch (e) {
-    debugPrint('Scheduled email processing error: $e');
+    debugPrint('Scheduled email/purge processing error: $e');
   }
 }
 
